@@ -284,7 +284,8 @@ def _hs_solve(problem, start, outer=100, state=None, **options):
 
 @pytest.mark.parametrize("model_mu,start", [("Mu_Tolerance", [1.5, 4.5, 3.5, 1.5]),
                                             ("Mu_Adaptative_1", [1.5, 4.5, 3.5, 1.5]),
-                                            ("Mu_Tolerance", [1.0, 5.0, 5.0, 1.0])])
+                                            ("Mu_Tolerance", [1.0, 5.0, 5.0, 1.0]),
+                                            ("Mu_Tolerance", [5.0, 5.0, 5.0, 5.0])])
 def test_hs71_reaches_the_published_solution_from_inside_and_from_the_bound(model_mu, start):
     path, multipliers, f = _hs_solve(71, start, model_mu=model_mu, eta_tol=1e-10, omega_tol=1e-12)
     assert jnp.allclose(path[-1], jnp.array(HS71_X), rtol=0, atol=1e-6)
@@ -293,10 +294,13 @@ def test_hs71_reaches_the_published_solution_from_inside_and_from_the_bound(mode
     assert jnp.allclose(jnp.array(multipliers), jnp.array(HS71_MULTIPLIERS), rtol=0, atol=1e-6 if start[1] < 5 else 1e-5)
 
 
-def test_hs35_reaches_the_published_solution():
-    path, _, f = _hs_solve(35, [0.5, 0.5, 0.5])
+@pytest.mark.parametrize("start", [[0.5, 0.5, 0.5], [0.0, 0.0, 0.0], [0.01, 0.01, 0.01]])
+def test_hs35_reaches_the_published_solution(start):
+    # The constraint is active with multiplier 2/9. Starts on or near x >= 0 used to stall (error 0.27 after 100 updates).
+    path, multipliers, f = _hs_solve(35, start)
     assert jnp.allclose(path[-1], jnp.array([4 / 3, 7 / 9, 4 / 9]), rtol=0, atol=1e-6)
     assert abs(f - 1 / 9) < 1e-6
+    assert abs(multipliers[0] - 2 / 9) < 1e-6
 
 
 def test_only_a_start_on_a_bound_is_pushed_inside():
@@ -305,10 +309,23 @@ def test_only_a_start_on_a_bound_is_pushed_inside():
     x = jnp.array([1.0, 5.0, 1.5, 4.9])
     to_x, z = _bound_reparametrization(x, (1.0, 5.0), push=True)
     assert jnp.allclose(to_x(z)[:2], jnp.array([1.01, 4.96]), rtol=1e-14, atol=0)
-    assert jnp.all(z[2:] == jnp.arctanh((x[2:] - 3.0) / 2.0))
+    assert jnp.all(z[2:] == jnp.arcsin((x[2:] - 3.0) / 2.0))
     # An interior start follows the unpushed path bit for bit.
     start = [1.5, 4.5, 3.5, 1.5]
     assert jnp.array_equal(_hs_solve(71, start, 30)[0], _hs_solve(71, start, 30, state=optax.EmptyState())[0])
+
+def test_alm_lbfgs_reports_whether_the_inner_solve_converged():
+    # Rosenbrock with a slack equality constraint: one inner L-BFGS step cannot reach omega, 200 can.
+    rosenbrock = lambda x: jnp.sqrt((1 - x[0]) ** 2 + 100 * (x[1] - x[0] ** 2) ** 2)
+    constraint = eq(lambda x: x[0] - x[0])
+    for inner_maxiter, converged in ((1, False), (200, True)):
+        x = jnp.array([-1.2, 1.0])
+        params = x, constraint.init(x)
+        solver = ALM_model_lbfgs(constraint, loss=rosenbrock, inner_maxiter=inner_maxiter, omega_tol=1e-6)
+        state, gradient, info = solver.init(params)
+        params, state, gradient, info = solver.update(params, state, gradient, info)
+        assert bool(info[3]["converged"]) is converged
+        assert 1 <= int(info[3]["steps"]) <= inner_maxiter
 
 
 if __name__ == "__main__":

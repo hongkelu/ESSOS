@@ -110,6 +110,7 @@ class SelectiveConstraint:
     No need to specify indices - just the dependency names!
     
     Why filtering is necessary:
+
     - Different constraints may require different subsets of arguments (e.g., one depends on 
       'field' only, another on 'coil' only, a third on both).
     - Named filtering ensures each constraint receives only its required arguments, avoiding:
@@ -658,12 +659,15 @@ class ALM(NamedTuple):
 
 
 def _bound_reparametrization(params, bounds, push=False):
-    """Finite intervals use tanh; one-sided bounds reflect at their finite endpoint.
+    """Finite intervals use x = mid + half sin z; one-sided bounds reflect at their finite endpoint.
+
+    The slope cos z falls as the square root of the distance to a bound. With tanh it fell linearly,
+    so a loose inner solve moved an iterate near a bound by about distance^2 and it never left.
 
     With ``push`` (first outer iteration only) a start nearer a finite box bound than
     min(1e-2 max(1, |bound|), 1e-2 (upper - lower)) is moved to that distance, as IPOPT moves its
     start (Waechter and Biegler 2006, Sec. 3.6; bound_push = bound_frac = 1e-2). On a bound the
-    slope 1 - tanh^2 is zero and the inner solve cannot leave it. Later iterates are not pushed.
+    slope cos z is zero and the inner solve cannot leave it. Later iterates are not pushed.
     """
     lower, upper = (jnp.asarray(bound, dtype=params.dtype) for bound in bounds)
     has_lower, has_upper = jnp.isfinite(lower), jnp.isfinite(upper)
@@ -678,7 +682,7 @@ def _bound_reparametrization(params, bounds, push=False):
     push_lo = jnp.where(push, jnp.minimum(1e-2 * jnp.maximum(1.0, jnp.abs(lo)), 1e-2 * width) / half, margin)
     push_hi = jnp.where(push, jnp.minimum(1e-2 * jnp.maximum(1.0, jnp.abs(hi)), 1e-2 * width) / half, margin)
     scaled = jnp.clip((params - mid) / half, -1 + push_lo, 1 - push_hi)
-    box_initial = jnp.arctanh(scaled)
+    box_initial = jnp.arcsin(scaled)
     distance = jnp.where(has_lower, params - lo, hi - params)
     initial = jnp.where(both, box_initial,
                         jnp.where(has_lower | has_upper, distance, params))
@@ -688,7 +692,7 @@ def _bound_reparametrization(params, bounds, push=False):
         # Reflection includes the endpoint exactly and lets a boundary start
         # move inward, unlike an exponential/softplus inverse at zero distance.
         one_sided = jnp.where(has_lower, lo + jnp.abs(z), hi - jnp.abs(z))
-        result = jnp.where(both, mid + half * jnp.tanh(z),
+        result = jnp.where(both, mid + half * jnp.sin(z),
                            jnp.where(has_lower | has_upper, one_sided, z))
         return jnp.where(fixed, lo, result)
 
@@ -708,7 +712,7 @@ def ALM_model_lbfgs(constraints: BaseConstraint,#List of constraints
     eta_tol=1.e-8,             #floor of the feasibility tolerance eta_k (eta_* of Nocedal-Wright Alg. 17.4)
     omega_tol=1.e-10,          #floor of the inner L-BFGS rtol/atol omega_k (omega_* of Alg. 17.4)
     bounds=None,               #(lower, upper) box for main params; None = unbounded
-    inner_maxiter=50,          #maximum iterations of each inner L-BFGS-B solve
+    inner_maxiter=50,          #maximum steps of each inner optimistix L-BFGS solve (box bounds by tanh reparametrization)
     history_size=10,           #L-BFGS memory of the inner solve
     **kargs,                   #Extra key arguments for loss
 ):
@@ -720,7 +724,8 @@ def ALM_model_lbfgs(constraints: BaseConstraint,#List of constraints
         grad,info=jax.grad(lagrangian,has_aux=True,argnums=(0,1))(main_params,lagrange_params,**kargs)  
         # With bounds the state flags the first update, the only one that pushes the start inside.
         lag_state=optax.EmptyState() if bounds is None else jnp.asarray(True)
-        return lag_state,grad,info        
+        # info[3] is the inner-solve report of update_fn; here a placeholder of the same structure keeps update_fn from retracing
+        return lag_state,grad,(*info, dict(converged=jnp.asarray(False), steps=jnp.asarray(0)))
 
     if model_lagrangian=='Standard':
         def lagrangian(main_params,lagrange_params,**kargs):
@@ -754,6 +759,7 @@ def ALM_model_lbfgs(constraints: BaseConstraint,#List of constraints
         sol = optimistix.minimise(lambda z, lp: lagrangian(to_x(z), lp, **kargs), solver, z0, lagrange_params,
                                   has_aux=True, max_steps=inner_maxiter, throw=False)
         main_params = to_x(sol.value)
+        inner = dict(converged=sol.result == optimistix.RESULTS.successful, steps=sol.stats["num_steps"])
         grad,info = jax.grad(lagrangian,has_aux=True,argnums=(0,1))(main_params,lagrange_params,**kargs)  
         
         # Choose cross-constraint Mu_Tolerance updater or per-constraint updater
@@ -777,7 +783,7 @@ def ALM_model_lbfgs(constraints: BaseConstraint,#List of constraints
         lagrange_params = optax.apply_updates(lagrange_params, lag_updates) 
         params=main_params,lagrange_params
         grad,info = jax.grad(lagrangian,has_aux=True,argnums=(0,1))(main_params,lagrange_params,**kargs)              
-        return params,lag_state,grad,info           
+        return params,lag_state,grad,(*info, inner)  # info[3]: whether the inner L-BFGS reached omega, and its steps
      
 
 
