@@ -680,17 +680,44 @@ def test_step_at_dtmin_is_kept_although_t0_plus_dtmin_minus_t0_exceeds_dtmin():
 
 def test_step_at_dtmin_is_kept_with_the_two_tuple_state_of_diffrax_0_7_0(monkeypatch):
     """The parent controller of diffrax 0.7.0 returns a two-tuple state and rejects the step at dtmin."""
-    from diffrax import PIDController
+    from diffrax import RESULTS, PIDController
     from essos.dynamics import _EventSteps
 
     dtmin = 1e-8
     t0 = next(t for t in np.linspace(1e-6, 1e-4, 4001) if (t + dtmin) - t > dtmin)
     t1 = t0 + dtmin  # t1 - t0 exceeds dtmin by the rounding of t0
     monkeypatch.setattr(PIDController, "adapt_step_size",
-                        lambda self, t0, t1, *a: (jnp.array(False), t0, t1, False, (1.0, 1.0), None))
+                        lambda self, t0, t1, *a: (jnp.array(False), t0, t1, False, (1.0, 1.0), RESULTS.successful))
     controller = _EventSteps(rtol=1e-8, atol=1e-8, dtmin=dtmin, force_dtmin=True)
     keep, t0_next, t1_next, *_ = controller.adapt_step_size(t0, t1, jnp.ones(3), jnp.ones(3), None, None, 5, (1.0, 1.0))
     assert keep and t0_next == t1 and t1_next == pytest.approx(t1 + (t1 - t0))
+
+def test_orbit_that_closes_on_a_singularity_stops_the_batch_early():
+    """dx/dt = x^2 blows up at t = 1/x0 (x = x0 / (1 - x0 t)), the finite-time singularity a guiding center meets at a
+    coil filament. The step size shrinks with the distance to it until time cannot resolve the step. That orbit used
+    to reject steps until max_steps and hold every particle of the batch; now it fails within a few hundred steps and
+    the others of the batch are untouched."""
+    import diffrax
+    from essos.dynamics import _EventSteps
+
+    def solve(x0, singular):
+        rhs = lambda t, y, args: jnp.where(singular, y**2, -y)
+        return diffrax.diffeqsolve(
+            diffrax.ODETerm(rhs), diffrax.Dopri8(), 0.0, 2.0, 1e-3, x0,
+            stepsize_controller=_EventSteps(rtol=1e-8, atol=1e-8, pcoeff=0.4, icoeff=0.3, dcoeff=0),
+            max_steps=100_000, throw=False, saveat=diffrax.SaveAt(t1=True))
+
+    x0 = jnp.linspace(0.5, 1.5, 8)
+    healthy = jax.vmap(solve)(x0, jnp.zeros(8, bool))
+    mixed = jax.vmap(solve)(jnp.append(x0, 1.0), jnp.append(jnp.zeros(8, bool), True))
+    steps = mixed.stats["num_steps"]
+    ok, stalled = mixed.result == diffrax.RESULTS.successful, mixed.result == diffrax.RESULTS.dt_min_reached
+    assert ok[:8].all() and stalled[8]
+    assert int(steps.max()) < 1000
+    assert float(mixed.ts[8][0]) == pytest.approx(1.0, abs=1e-9)  # the blow-up time 1 / x0
+    np.testing.assert_array_equal(mixed.ys[:8], healthy.ys)
+    np.testing.assert_allclose(healthy.ys[:, 0], x0 * np.exp(-2.0), rtol=1e-6)
+
 
 def test_full_orbit_collisions_keep_a_maxwellian_at_the_background_temperature():
     """Without the noise-induced drift sigma_ik d_j sigma_jk / 2 a thermal
@@ -846,10 +873,6 @@ def test_tracing_trace_collisions_adaptative(field, particles,electric_field):
     assert species.mass.shape == (2,)
     assert species.charge.shape == (2,)
     assert trajectories.shape == (particles.nparticles, 200, 5)
-
-if __name__ == "__main__":
-    pytest.main()
-
 
 def test_tracing_max_steps_is_configurable_and_bounded():
     """The Diffrax ceiling used to be 1e10, so a trace that could not finish ran
@@ -1964,3 +1987,47 @@ def test_full_orbit_in_a_uniform_field_gyrates_at_the_cyclotron_frequency_and_la
         np.testing.assert_allclose(y[k, :, :3], expected, rtol=0, atol=1e-7 * larmor[k])
     energies = np.asarray(tracing.energy())
     np.testing.assert_allclose(energies, np.broadcast_to(energies[:, :1], energies.shape), rtol=1e-7)
+
+
+@pytest.mark.parametrize("T_keV, table", [(1, 6.857e-21), (2, 2.977e-19), (5, 1.37e-17), (10, 1.136e-16),
+                                           (20, 4.330e-16), (50, 8.649e-16), (100, 8.45e-16)])
+def test_dt_reactivity_matches_bosch_hale_table(T_keV, table):
+    """Bosch & Hale (1992) values in cm^3/s; 5 and 100 keV to the three digits of Heltemes, Moses & Santarius,
+    UWFDM-1268 (2005), Table 6."""
+    from essos.dynamics import dt_reactivity
+    assert float(dt_reactivity(T_keV)) == pytest.approx(1e-6 * table, rel=4e-3)
+
+
+def test_volume_births_follow_the_fusion_source():
+    """The radial marginal is n^2 <sigma v>(T) dV/ds with dV/ds from the wout (KS, 1% critical value)."""
+    from netCDF4 import Dataset
+    from essos.dynamics import dt_reactivity, sample_births
+    wout = Path(__file__).parents[1] / "examples/input_files/wout_LandremanPaul2021_QA_reactorScale_lowres.nc"
+    vmec, n = Vmec(str(wout)), 400
+    births = np.asarray(sample_births(vmec, n, jax.random.key(0)))
+    with Dataset(wout) as d:
+        vp, ns = d["vp"][1:].data, int(d["ns"][:])
+    s = np.linspace(0, 1, 2001)
+    p = (1 - s**5) ** 2 * np.asarray(dt_reactivity(11.5 * (1 - s))) * np.interp(s, (np.arange(1, ns) - 0.5) / (ns - 1), vp)
+    cdf = np.concatenate([[0], np.cumsum(p[1:] + p[:-1])])
+    model = np.interp(np.sort(births[:, 0]), s, cdf / cdf[-1])
+    assert np.max(np.abs(model - np.arange(1, n + 1) / n)) < 1.63 / np.sqrt(n)
+    assert abs(births[:, 3].mean()) < 3 / np.sqrt(3 * n)  # isotropic pitch
+    np.testing.assert_array_equal(np.asarray(sample_births(vmec, 7, jax.random.key(0))), births[:7])
+    surface = np.asarray(sample_births(vmec, 8, jax.random.key(1), s=0.3))
+    assert np.all(surface[:, 0] == 0.3)
+
+
+def test_births_in_boozer_angles_and_a_failed_rejection():
+    """In a Boozer field the density is (G + iota I) / B^2, here constant; too few candidates is an error."""
+    from essos.dynamics import sample_births
+
+    class Uniform:
+        nfp = 2
+        profiles = staticmethod(lambda s: ((0.4, 2.0, 0.5),))
+        modB = staticmethod(lambda s, theta, phi: 1.0 + 0 * s)
+
+    births = np.asarray(sample_births(Uniform(), 64, jax.random.key(0), s=0.3))
+    assert np.all(births[:, 0] == 0.3) and np.all((births[:, 1:3] >= 0) & (births[:, 1:3] <= 2 * np.pi))
+    with pytest.raises(ValueError, match="rejection sampling failed"):
+        sample_births(Uniform(), 64, jax.random.key(0), s=0.3, candidates=1)
