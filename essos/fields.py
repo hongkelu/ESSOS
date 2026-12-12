@@ -38,7 +38,7 @@ def evaluate(field, points, quantity="B", chunk_size=None):
                          f"e.g. 1024; got {chunk_size!r}")
     method, flat = getattr(field, quantity), points.reshape((-1, 3))
     flat = vmap(method)(flat) if chunk_size is None else lax.map(
-        jax.checkpoint(method, prevent_cse=False), flat, batch_size=int(chunk_size))
+        jax.checkpoint(lambda x: method(x), prevent_cse=False), flat, batch_size=int(chunk_size))
     return flat.reshape(points.shape[:-1] + flat.shape[1:])
 
 
@@ -145,13 +145,14 @@ def _cartesian_gc_quantities(field, points):
 def _biot_savart(points, gamma, gamma_dash, currents, chunk=None):
     """Biot-Savart field at one point, summed ``chunk`` coils at a time.
 
-    By default all coils at once on accelerators and 8 at a time on CPU, where smaller temporaries are faster.
+    Accelerators sum all coils in one step. CPU uses one step for up to 10 coils and groups of 8 above that.
+    For 9 or 10 coils, pass ``chunk=8`` to limit the temporary coil dimension to 8.
     The current-weighted sum is a contraction on CPU, 2-3x faster there under jacfwd, and a broadcast product on GPU.
     Each scan step is checkpointed, so only chunk x quadrature temporaries are live, also in reverse mode.
     The last chunk is filled with zero-current copies of the last coil.
     """
     cpu = jax.default_backend() == "cpu"
-    chunk = min(chunk or (8 if cpu else gamma.shape[0]), gamma.shape[0])
+    chunk = min(chunk or (8 if cpu and gamma.shape[0] > 10 else gamma.shape[0]), gamma.shape[0])
     pad = -gamma.shape[0] % chunk
     fill = lambda a, v: jnp.concatenate([a, jnp.repeat(v, pad, axis=0)]).reshape(-1, chunk, *a.shape[1:])
     xs = (fill(gamma, gamma[-1:]), fill(gamma_dash, gamma_dash[-1:]), fill(currents, jnp.zeros(1, currents.dtype)))

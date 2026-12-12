@@ -1,4 +1,4 @@
-# Rotational transform of a coil field
+# Rotational transform from coils and trajectories
 
 `essos.rotational_transform` computes $\iota$ of the flux surfaces of a coil
 field without a VMEC run. It is jit-able and differentiable with respect to the
@@ -37,7 +37,13 @@ The solve is wrapped in `solvax.root_solve`, so the derivative of the axis with
 respect to the coils uses the implicit function theorem, and the refinement
 iterations are never differentiated. `magnetic_axis` takes `steps=64` by
 default; `rotational_transform` calls it with its own `steps` when `axis` is
-not given, starting from $(R, Z) = (\mathrm{field.r\_axis}, 0)$.
+not given. With `RZ0=None` the guess at $\phi_0$ is a least-squares Fourier fit,
+in $\phi$ with the field-period symmetry, to the $(R, Z)$ centres of all the coils,
+which follows a shaped axis. A field without coils starts from
+$(R, Z) = (\mathrm{field.r\_axis}, 0)$. For the QH coils in
+`examples/input_files/ESSOS_biot_savart_QH_simple_scaled.json` at $\phi_0 = 0$
+the axis is at $R = 17.07$ m; from $(\mathrm{r\_axis}, 0) = (14.9, 0)$ m the
+centroid rounds and Newton diverge, and from the coil centres they converge.
 
 ## Weighted Birkhoff average
 
@@ -80,6 +86,7 @@ the observed convergence of either average.
 | `weighted` | `True` | Birkhoff weights, else plain average |
 | `phi0` | 0 | toroidal angle of the starting section |
 | `axis` | `None` | found with `magnetic_axis` |
+| `return_error` | `False` | also return $\lvert\iota_N - \iota_{2N}\rvert$ |
 
 `R0` and `Z0` may be arrays; each point is one field line, and the result has
 their broadcast shape. The cost is `n_periods * steps` field evaluations per line,
@@ -88,8 +95,58 @@ times four for RK4, plus the axis. When `axis` is not given, the axis solve adds
 each with a Jacobian. Its convergence is heuristic, and the implicit derivative
 assumes a converged, nonsingular fixed point.
 
-Points on or near an island or a chaotic region do not lie on a smooth
-surface, and the average does not converge there.
+Points in a chaotic region do not lie on a smooth surface, and the average does
+not converge there; next to a low-order rational surface it converges slowly.
+`return_error=True` also traces every line for $2N$ periods in the same scan and
+returns $\lvert\iota_N - \iota_{2N}\rvert$, with $\iota_N$ the returned value, unchanged.
+On the QA coils at `steps=64` it is $2\times10^{-5}$ at 64 periods and $6\times10^{-9}$
+at 512 periods on a surface 2 cm from the axis. On lines in the chaotic edge at
+64 periods it ranges from $10^{-5}$ to $3\times10^{-2}$ and varies from line to line
+and with the JAX version. With more periods it levels off on these coils,
+between about $10^{-9}$ and $10^{-6}$ on the surfaces tried.
+A small error does not prove that a line lies on a flux surface, because the
+average also converges inside an island chain: on lines inside the 1/3 island
+chain of the QA coils it is $5\times10^{-5}$ to $2\times10^{-4}$ at 64 periods.
+A large error marks a chaotic line.
+
+## Winding from saved field lines
+
+`essos.poincare.section_crossings` finds crossings by unwrapping the Cartesian
+azimuth and linearly interpolating $R$ and $Z$. Pass its three output arrays
+and the magnetic axis $(R,Z)$ on the section to `iota_from_crossings`. The
+estimate divides the change in the unwrapped geometric poloidal angle about
+the axis by the signed toroidal angle swept between the first and last
+crossings. Reversing the trace reverses both changes and gives the same sign
+of $\iota$.
+
+The saved azimuth must change by less than $\pi$ per step. The poloidal angle
+must also change by less than $\pi$ between section crossings. For a field
+with `nfp` identical toroidal periods, pass `nfp` to both functions to use
+sections spaced by $2\pi/n_{\rm fp}$. These sections coincide in the $(R,Z)$
+plane because the field and axis repeat each period. The winding is still
+reported per full toroidal turn. The finite-trace error includes the phase
+difference between geometric and straight-field-line angles at the two
+ends, which is divided by the traced angle.
+
+The Landreman–Paul QA equilibrium shipped with ESSOS has two field periods.
+The example draws its $\phi=0$
+section, uses both equivalent sections for winding, and overlays the
+estimates on the VMEC `iotaf` profile on the full radial mesh. Run from the
+repository root to write `signed_poincare_winding.png` and print the
+crossing counts and absolute errors for the six seed surfaces.
+[Landreman and Paul, Physical Review Letters 128, 035001 (2022)](https://doi.org/10.1103/PhysRevLett.128.035001)
+
+```console
+python examples/fieldline_tracing/signed_poincare_winding.py
+```
+
+The paired case file runs the same field-line trace from the command line
+and saves the standard section plots and trajectory data in
+`signed_poincare_cli/`.
+
+```console
+essos examples/fieldline_tracing/signed_poincare_winding.toml
+```
 
 ## References
 
