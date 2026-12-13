@@ -1,4 +1,3 @@
-import math
 import jax
 
 # from build.lib.essos import coils
@@ -53,15 +52,11 @@ def loss_r0_near_axis(field_nearaxis, r0_target=1.0):
 
 
 ##############################Particle confinement losses ##############################
-def _guiding_centre(field, particles, states, half_step=0.0):
-    """Guiding centre X = x - b x v / Omega, with Omega = q |B| / m, of full-orbit states (x, v).
-
-    The Boris pusher stores x_n with v_{n-1/2}, which differ in phase by half a step: ``half_step`` = dt / 2 moves x back
-    to x_{n-1/2}, where it is synchronous with v to second order (without it the guiding centre is off by
-    rho Omega dt / 2, 7 mm at 20 steps per gyration, in a direction that turns with the gyrophase).
-    """
+def _guiding_centre(field, particles, states):
+    """Guiding centre X = x - b x v / Omega, with Omega = q |B| / m, of full-orbit states (x, v) saved at the same time
+    (Boris included: it saves x and v at whole steps)."""
     def one(state):
-        x = state[:3] - half_step * state[3:]
+        x = state[:3]
         B = field.B_contravariant(x)
         return x - jnp.cross(B, state[3:]) * particles.mass / (particles.charge * jnp.dot(B, B))
     return vmap(vmap(one))(states)
@@ -78,13 +73,8 @@ def _orbit(field, particles, timestep=1.e-8, maxtime=1e-5, num_steps=300, trace_
                      boundary=boundary).trajectories
     xyz = states[:, :, :3]
     if model.startswith('FullOrbit'):
-        half_step = 0.0
-        if model == 'FullOrbit_Boris':  # Tracing shortens the step so that a whole number of steps fits between saves
-            half_step = maxtime / (num_steps - 1) / max(1, math.ceil(maxtime / ((num_steps - 1) * timestep) - 1e-9)) / 2
-        xyz = _guiding_centre(field, particles, states, half_step)
-        # The Boris pusher reads the launch velocity as v_{-1/2}, which moves the guiding centre of the orbit off the
-        # launch point by rho Omega dt / 2 (7 mm at 20 steps per gyration), in a gyrophase-dependent direction: that
-        # offset is not a drift, and a distance to the axis would count it. The drift is the displacement from the start.
+        xyz = _guiding_centre(field, particles, states)
+        # The drift is the displacement of the guiding centre from the start, not its distance to the axis.
         xyz = xyz - xyz[:, :1] + particles.initial_xyz[:, None]
     fac_xy = jnp.sqrt(jnp.square(xyz[:, :, 0]) + jnp.square(xyz[:, :, 1]))
     return xyz, fac_xy, fac_xy - field.r_axis + 1.e-12, xyz[:, :, 2] - field.z_axis + 1.e-12
@@ -311,6 +301,97 @@ def _symmetry_pairs(coils):
     i, j = np.repeat(np.arange(n_base), n), np.tile(np.arange(n), n_base)
     keep = i != j
     return (i[keep], j[keep]), 0.5 * n / n_base
+
+def _n_base_coils(coils):
+    """Number of base coils in ``coils.gamma``, which lists them before their symmetry copies."""
+    copies = coils.nfp * (2 if coils.stellsym else 1)
+    return max(1, coils.gamma.shape[0] // copies)
+
+
+def segment_distances(a, b):
+    """Distances between every segment of the closed polygon ``a`` (n, 3) and of ``b`` (m, 3), shape (n, m).
+
+    Interior closest points are included. Parallel and nearly parallel segments use endpoint projections.
+    Distances apply to the sampled polylines. At zero distance the implementation returns a zero AD derivative.
+    """
+    u, v = jnp.roll(a, -1, axis=0) - a, jnp.roll(b, -1, axis=0) - b
+    w = a[:, None] - b[None, :]
+    aa = jnp.sum(u * u, axis=-1)[:, None]
+    bb = jnp.sum(v * v, axis=-1)[None, :]
+    a_safe = jnp.where(aa > 0, aa, 1.0)
+    b_safe = jnp.where(bb > 0, bb, 1.0)
+    uv = jnp.einsum("ik,jk->ij", u, v)
+    uw, vw = jnp.sum(u[:, None] * w, axis=-1), jnp.sum(v[None, :] * w, axis=-1)
+    den = aa * bb - uv * uv
+    skew = den > 1e-14 * aa * bb
+    safe = jnp.where(skew, den, 1.0)
+    s, t = (uv * vw - bb * uw) / safe, (aa * vw - uv * uw) / safe
+
+    def squared(s, t):
+        q = w + s[..., None] * u[:, None] - t[..., None] * v[None, :]
+        return jnp.sum(q * q, axis=-1)
+
+    interior = skew & (s >= 0) & (s <= 1) & (t >= 0) & (t <= 1)
+    candidates = [squared(jnp.zeros_like(uw), jnp.clip(vw / b_safe, 0, 1)),
+                  squared(jnp.ones_like(uw), jnp.clip((vw + uv) / b_safe, 0, 1)),
+                  squared(jnp.clip(-uw / a_safe, 0, 1), jnp.zeros_like(uw)),
+                  squared(jnp.clip((uv - uw) / a_safe, 0, 1), jnp.ones_like(uw)),
+                  jnp.where(interior, squared(s, t), jnp.inf)]
+    distance_squared = jnp.min(jnp.stack(candidates), axis=0)
+    at_zero = distance_squared == 0
+    return jnp.where(at_zero, 0.0, jnp.sqrt(jnp.where(at_zero, 1.0, distance_squared)))
+
+
+@jit
+def coil_coil_distances(coils):
+    """Distance from each base-coil segment to the nearest other coil, including symmetry copies.
+
+    Shape (base coils, segments). The minimum is the sampled coil-coil separation.
+    Coil pairs are mapped one at a time to bound memory.
+    """
+    gamma = coils.gamma
+    indices = jnp.arange(gamma.shape[0])
+
+    def from_base(b):
+        def to(j):
+            return jnp.where(j == b, jnp.inf, jnp.min(segment_distances(gamma[b], gamma[j]), axis=1))
+        return jnp.min(jax.lax.map(to, indices), axis=0)
+
+    return jax.lax.map(from_base, indices[:_n_base_coils(coils)])
+
+
+@jit
+def coil_self_distances(coils):
+    """Distance from each base-coil segment to its nonadjacent segments, shape (base coils, segments).
+
+    These values measure the sampled polyline and can miss intersections of the underlying Fourier curve.
+    """
+    gamma = coils.gamma[:_n_base_coils(coils)]
+    n = gamma.shape[1]
+    offset = jnp.abs(jnp.arange(n)[:, None] - jnp.arange(n)[None, :])
+    nonadjacent = jnp.minimum(offset, n - offset) > 1
+    return jax.lax.map(lambda p: jnp.min(jnp.where(nonadjacent, segment_distances(p, p), jnp.inf), axis=1), gamma)
+
+
+@jit
+def coil_surface_distances(coils, surface):
+    """Distance from each coil point (every symmetry copy) to the nearest point of ``surface.gamma``.
+
+    Shape (coils, points); its minimum is the coil-surface clearance.  Points are mapped one at a time to bound
+    memory, and derivatives flow to both the coils and the surface.
+    """
+    targets = surface.gamma.reshape(-1, 3)
+    points = coils.gamma.reshape(-1, 3)
+    distance = jax.lax.map(lambda p: jnp.sqrt(jnp.min(jnp.sum((p - targets) ** 2, axis=1)) + 1e-30), points)
+    return distance.reshape(coils.gamma.shape[:2])
+
+
+@jit
+def coil_mean_squared_curvature(coils):
+    """Arc-length mean of the squared curvature of every coil, shape (coils,)."""
+    speed = jnp.linalg.norm(coils.gamma_dash, axis=-1)
+    return jnp.sum(coils.curvature ** 2 * speed, axis=1) / jnp.sum(speed, axis=1)
+
 
 def compute_candidates(coils, min_separation):
     centers = coils.curves.curves[:, :, 0]
