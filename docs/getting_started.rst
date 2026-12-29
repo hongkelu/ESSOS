@@ -196,9 +196,11 @@ LXCat text file::
     gas = BackgroundSpecies(1, jnp.array([39.948]), jnp.array([0.]), jnp.array([1e22]),
                             jnp.array([0.026]), cross_sections=[read_lxcat("argon.txt")])
 
-ESSOS ships no such file: download one from www.lxcat.net under its terms and
-cite the database as its header asks. ``electron_collisions`` builds the same
-object from arrays. ``FullOrbitCollisions`` then samples single collisions with
+ESSOS ships no such file: download one gas from www.lxcat.net under its terms, with
+its elastic or effective, excitation and ionisation cross sections. Cite the
+database as its header asks, with its author, the version and the retrieval date.
+``electron_collisions`` builds the same object from arrays. Cite their source in
+the same way. ``FullOrbitCollisions`` then samples single collisions with
 the null-collision method (Vahedi & Surendra 1995). Scattering is isotropic in
 the centre of mass, so the elastic entry must be the momentum-transfer cross
 section. Ionisation shares the energy above the threshold equally between two
@@ -208,8 +210,12 @@ matters. The largest collision rate is ``nu_max = n * table.max_rate() / sqrt(m)
 with the electron mass ``m`` and ``table`` the result of ``read_lxcat``. In a gas
 with a constant cross section the mean energy is 1.2 % too high at
 ``timestep = 0.8 / nu_max`` and 3.1 % at ``1.6 / nu_max``; ``Tracing`` rejects a
-``timestep`` above ``2 / nu_max``. Collisions are discrete events, so gradients
-through a trace (reverse mode only) miss the change of the collision probabilities.
+``timestep`` above ``2 / nu_max``. Without a ``timestep`` it takes 1e-8 s or
+``0.15 / nu_max``, whichever is smaller. In argon at 113 Td, measured at 1e22 m^-3,
+the drift is about 2 % too high at ``0.6 / nu_max``, about 0.6 % at ``0.3 / nu_max``
+and about 0.2 % at ``0.15 / nu_max``. The fitted order for the flux drift was
+1.89 +- 0.20. Collisions are discrete events, so gradients through a trace
+(reverse mode only) miss the change of the collision probabilities.
 
 The neutral operator is a Fokker-Planck model that matches the momentum-transfer
 rate, so low-field ion mobilities come out within a few percent (Ar+ in Ar at
